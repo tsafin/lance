@@ -25,7 +25,7 @@ use arrow_array::{
     types::{ArrowDictionaryKeyType, UInt16Type, UInt32Type, UInt64Type, UInt8Type},
     Array, ArrayRef, OffsetSizeTrait, UInt64Array,
 };
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer};
+use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer};
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use lance_arrow::DataTypeExt;
@@ -1375,6 +1375,18 @@ fn max_index_val(index_type: &DataType) -> u64 {
     }
 }
 
+/// Returns a tightly sliced key buffer for dictionary indices.
+///
+/// Arrow arrays can carry non-zero offsets into a shared backing buffer. For dictionary keys we
+/// only need the live range, so avoid cloning unrelated bytes.
+fn dictionary_index_buffer(indices: &dyn Array) -> Buffer {
+    let index_data = indices.to_data();
+    let bytes_per_index = indices.data_type().byte_width();
+    let offset_bytes = index_data.offset() * bytes_per_index;
+    let len_bytes = index_data.len() * bytes_per_index;
+    index_data.buffers()[0].slice_with_length(offset_bytes, len_bytes)
+}
+
 // If we get multiple dictionary arrays and they don't all have the same dictionary
 // then we need to normalize the indices.  Otherwise we might have something like:
 //
@@ -1440,8 +1452,8 @@ fn arrow_dictionary_to_data_block(arrays: &[ArrayRef], validity: Option<NullBuff
 
         let null_index_arr = null_index_arr.into_data();
         let null_index_bytes = &null_index_arr.buffers()[0];
-        // Need to make a copy here since indices isn't mutable, could be avoided in theory
-        let mut indices_bytes = indices.to_data().buffers()[0].to_vec();
+        // Need to make a copy here since indices isn't mutable, but only copy the active slice.
+        let mut indices_bytes = dictionary_index_buffer(indices).to_vec();
         for invalid_idx in (!validity.inner()).set_indices() {
             indices_bytes[invalid_idx * bytes_per_index..(invalid_idx + 1) * bytes_per_index]
                 .copy_from_slice(null_index_bytes.as_slice());
@@ -1454,7 +1466,7 @@ fn arrow_dictionary_to_data_block(arrays: &[ArrayRef], validity: Option<NullBuff
         }
     } else {
         FixedWidthDataBlock {
-            data: LanceBuffer::from(indices.to_data().buffers()[0].clone()),
+            data: LanceBuffer::from(dictionary_index_buffer(indices)),
             bits_per_value: indices.data_type().byte_width() as u64 * 8,
             num_values,
             block_info: BlockInfo::new(),
