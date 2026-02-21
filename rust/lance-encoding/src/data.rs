@@ -1189,6 +1189,59 @@ fn arrow_binary_to_data_block(
     num_values: u64,
     bits_per_offset: u8,
 ) -> DataBlock {
+    if arrays.len() == 1 {
+        let data = arrays[0].to_data();
+        let bytes_per_offset = bits_per_offset as usize / 8;
+        let offsets = LanceBuffer::from(
+            data.buffers()[0].slice_with_length(
+                data.offset() * bytes_per_offset,
+                (data.len() + 1) * bytes_per_offset,
+            ),
+        );
+
+        // Zero-copy fast path for single-array binary/utf8 when offsets are already normalized.
+        // If offsets start from zero, we can reuse both offsets and value buffers as slices.
+        let data_range = if bits_per_offset == 32 {
+            let offsets_ref = offsets.borrow_to_typed_slice::<i32>();
+            let offsets = offsets_ref.as_ref();
+            if offsets.first().copied().unwrap_or(0) == 0 {
+                Some(
+                    offsets.first().copied().unwrap_or(0) as usize
+                        ..offsets.last().copied().unwrap_or(0) as usize,
+                )
+            } else {
+                None
+            }
+        } else {
+            let offsets_ref = offsets.borrow_to_typed_slice::<i64>();
+            let offsets = offsets_ref.as_ref();
+            if offsets.first().copied().unwrap_or(0) == 0 {
+                Some(
+                    offsets.first().copied().unwrap_or(0) as usize
+                        ..offsets.last().copied().unwrap_or(0) as usize,
+                )
+            } else {
+                None
+            }
+        };
+
+        if let Some(data_range) = data_range {
+            let data = LanceBuffer::from(
+                data.buffers()[1].slice_with_length(
+                    data_range.start,
+                    data_range.end.saturating_sub(data_range.start),
+                ),
+            );
+            return DataBlock::VariableWidth(VariableWidthBlock {
+                data,
+                offsets,
+                bits_per_offset,
+                num_values,
+                block_info: BlockInfo::new(),
+            });
+        }
+    }
+
     let data_vec = arrays.iter().map(|arr| arr.to_data()).collect::<Vec<_>>();
     let bytes_per_offset = bits_per_offset as usize / 8;
     let offsets = data_vec
