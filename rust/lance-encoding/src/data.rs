@@ -1226,10 +1226,22 @@ fn arrow_binary_to_data_block(
 
 fn encode_flat_data(arrays: &[ArrayRef], num_values: u64) -> LanceBuffer {
     let bytes_per_value = arrays[0].data_type().byte_width();
+
+    if arrays.len() == 1 {
+        // Zero-copy fast path: reuse the underlying Arrow values buffer for single-array pages.
+        let data = arrays[0].to_data();
+        let offset_bytes = data.offset() * bytes_per_value;
+        let len_bytes = data.len() * bytes_per_value;
+        return LanceBuffer::from(data.buffers()[0].slice_with_length(offset_bytes, len_bytes));
+    }
+
     let mut buffer = Vec::with_capacity(num_values as usize * bytes_per_value);
     for arr in arrays {
         let data = arr.to_data();
-        buffer.extend_from_slice(data.buffers()[0].as_slice());
+        let offset_bytes = data.offset() * bytes_per_value;
+        let len_bytes = data.len() * bytes_per_value;
+        let values = data.buffers()[0].slice_with_length(offset_bytes, len_bytes);
+        buffer.extend_from_slice(values.as_slice());
     }
     LanceBuffer::from(buffer)
 }

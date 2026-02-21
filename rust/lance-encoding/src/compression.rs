@@ -67,7 +67,7 @@ use arrow_array::{cast::AsArray, types::UInt64Type};
 use fsst::fsst::{FSST_LEAST_INPUT_MAX_LENGTH, FSST_LEAST_INPUT_SIZE};
 use lance_core::{datatypes::Field, error::LanceOptionExt, Error, Result};
 use snafu::location;
-use std::{str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc, env, sync::OnceLock};
 
 /// Default threshold for RLE compression selection when the user explicitly provides a threshold.
 ///
@@ -78,6 +78,19 @@ const DEFAULT_RLE_COMPRESSION_THRESHOLD: f64 = 0.5;
 
 // Minimum block size (32kb) to trigger general block compression
 const MIN_BLOCK_SIZE_FOR_GENERAL_COMPRESSION: u64 = 32 * 1024;
+
+fn stats_level_light() -> bool {
+    static LEVEL: OnceLock<bool> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match env::var("LANCE_STATS_LEVEL") {
+            Ok(val) => {
+                let v = val.to_ascii_lowercase();
+                v == "light" || v == "reduced" || v == "minimal" || v == "0"
+            }
+            Err(_) => false,
+        }
+    })
+}
 
 /// Trait for compression algorithms that compress an entire block of data into one opaque
 /// and self-described chunk.
@@ -166,6 +179,9 @@ fn try_rle_for_mini_block(
     data: &FixedWidthDataBlock,
     params: &CompressionFieldParams,
 ) -> Option<Box<dyn MiniBlockCompressor>> {
+    if stats_level_light() {
+        return None;
+    }
     let bits = data.bits_per_value;
     if !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
@@ -218,6 +234,9 @@ fn try_rle_for_block(
     version: LanceFileVersion,
     params: &CompressionFieldParams,
 ) -> Option<(Box<dyn BlockCompressor>, CompressiveEncoding)> {
+    if stats_level_light() {
+        return None;
+    }
     if version < LanceFileVersion::V2_2 {
         return None;
     }

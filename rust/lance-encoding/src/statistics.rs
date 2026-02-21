@@ -5,6 +5,8 @@ use std::{
     fmt::{self},
     hash::{Hash, RandomState},
     sync::Arc,
+    env,
+    sync::OnceLock,
 };
 
 use arrow_array::{cast::AsArray, types::UInt64Type, Array, ArrowPrimitiveType, UInt64Array};
@@ -26,6 +28,29 @@ pub enum Stat {
     MaxLength,
     RunCount,
     BytePositionEntropy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatsLevel {
+    Full,
+    Light,
+}
+
+fn stats_level() -> StatsLevel {
+    static LEVEL: OnceLock<StatsLevel> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match env::var("LANCE_STATS_LEVEL") {
+            Ok(val) => {
+                let v = val.to_ascii_lowercase();
+                if v == "light" || v == "reduced" || v == "minimal" || v == "0" {
+                    StatsLevel::Light
+                } else {
+                    StatsLevel::Full
+                }
+            }
+            Err(_) => StatsLevel::Full,
+        }
+    })
 }
 
 impl fmt::Debug for Stat {
@@ -78,13 +103,19 @@ impl ComputeStat for VariableWidthBlock {
         let data_size = self.data_size();
         let data_size_array = Arc::new(UInt64Array::from(vec![data_size]));
 
-        let cardinality_array = self.cardinality();
-
         let max_length_array = self.max_length();
+
+        let cardinality_array = if stats_level() == StatsLevel::Full {
+            Some(self.cardinality())
+        } else {
+            None
+        };
 
         let mut info = self.block_info.0.write().unwrap();
         info.insert(Stat::DataSize, data_size_array);
-        info.insert(Stat::Cardinality, cardinality_array);
+        if let Some(cardinality_array) = cardinality_array {
+            info.insert(Stat::Cardinality, cardinality_array);
+        }
         info.insert(Stat::MaxLength, max_length_array);
     }
 }
@@ -102,18 +133,23 @@ impl ComputeStat for FixedWidthDataBlock {
         let max_len = self.bits_per_value / 8;
         let max_len_array = Arc::new(UInt64Array::from(vec![max_len]));
 
-        // compute run count
-        let run_count_array = self.run_count();
-
-        // compute byte position entropy
-        let byte_position_entropy = self.byte_position_entropy();
+        let (run_count_array, byte_position_entropy) = if stats_level() == StatsLevel::Full {
+            // compute run count and byte position entropy in full stats mode
+            (Some(self.run_count()), Some(self.byte_position_entropy()))
+        } else {
+            (None, None)
+        };
 
         let mut info = self.block_info.0.write().unwrap();
         info.insert(Stat::DataSize, data_size_array);
         info.insert(Stat::BitWidth, max_bit_widths);
         info.insert(Stat::MaxLength, max_len_array);
-        info.insert(Stat::RunCount, run_count_array);
-        info.insert(Stat::BytePositionEntropy, byte_position_entropy);
+        if let Some(run_count_array) = run_count_array {
+            info.insert(Stat::RunCount, run_count_array);
+        }
+        if let Some(byte_position_entropy) = byte_position_entropy {
+            info.insert(Stat::BytePositionEntropy, byte_position_entropy);
+        }
     }
 }
 
@@ -319,7 +355,10 @@ impl GetStat for FixedWidthDataBlock {
             }
         }
 
-        if stat == Stat::Cardinality && (self.bits_per_value == 64 || self.bits_per_value == 128) {
+        if stat == Stat::Cardinality
+            && stats_level() == StatsLevel::Full
+            && (self.bits_per_value == 64 || self.bits_per_value == 128)
+        {
             let computed = self.cardinality();
             let mut block_info = self.block_info.0.write().unwrap();
             Some(
