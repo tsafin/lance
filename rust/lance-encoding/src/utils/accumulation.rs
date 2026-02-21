@@ -4,13 +4,43 @@
 //! An accumulation queue accumulates arrays until we have enough data to flush.
 
 use arrow_array::ArrayRef;
+use arrow_data::ArrayData;
 use lance_arrow::deepcopy::deep_copy_array;
 use log::{debug, trace};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayRetentionMode {
+    Keep,
+    Auto,
+}
+
+fn has_external_buffers(data: &ArrayData) -> bool {
+    if data
+        .buffers()
+        .iter()
+        .any(|buf| !buf.is_empty() && buf.capacity() == 0)
+    {
+        return true;
+    }
+
+    if data
+        .nulls()
+        .map(|nulls| {
+            let buf = nulls.buffer();
+            !buf.is_empty() && buf.capacity() == 0
+        })
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    data.child_data().iter().any(has_external_buffers)
+}
 
 #[derive(Debug)]
 pub struct AccumulationQueue {
     cache_bytes: u64,
-    keep_original_array: bool,
+    retention_mode: ArrayRetentionMode,
     buffered_arrays: Vec<ArrayRef>,
     current_bytes: u64,
     // Row number of the first item in buffered_arrays, reset on flush
@@ -23,14 +53,30 @@ pub struct AccumulationQueue {
 
 impl AccumulationQueue {
     pub fn new(cache_bytes: u64, column_index: u32, keep_original_array: bool) -> Self {
+        let retention_mode = if keep_original_array {
+            ArrayRetentionMode::Keep
+        } else {
+            ArrayRetentionMode::Auto
+        };
+
         Self {
             cache_bytes,
             buffered_arrays: Vec::new(),
             current_bytes: 0,
             column_index,
-            keep_original_array,
+            retention_mode,
             row_number: u64::MAX,
             num_rows: 0,
+        }
+    }
+
+    fn should_keep_array(&self, array: &ArrayRef) -> bool {
+        match self.retention_mode {
+            ArrayRetentionMode::Keep => true,
+            // Auto mode keeps arrays only when they are internally allocated.
+            // Externally-owned buffers (capacity == 0) are deep-copied to avoid
+            // retaining large foreign allocations through shared batch ownership.
+            ArrayRetentionMode::Auto => !has_external_buffers(&array.to_data()),
         }
     }
 
@@ -70,7 +116,7 @@ impl AccumulationQueue {
                 self.column_index,
                 self.current_bytes
             );
-            if self.keep_original_array {
+            if self.should_keep_array(&array) {
                 self.buffered_arrays.push(array);
             } else {
                 self.buffered_arrays.push(deep_copy_array(array.as_ref()))
