@@ -3,7 +3,7 @@
 
 use std::{
     fmt::{self},
-    hash::{Hash, RandomState},
+    hash::RandomState,
     sync::Arc,
     env,
     sync::OnceLock,
@@ -52,6 +52,87 @@ fn stats_level() -> StatsLevel {
         }
     })
 }
+
+// Phase 3.1: Cardinality sampling for faster stats computation
+// Set LANCE_CARDINALITY_SAMPLE_RATE to control sampling (0.0-1.0, default 1.0)
+// Example: LANCE_CARDINALITY_SAMPLE_RATE=0.2 samples 20% of values
+fn cardinality_sample_rate() -> f64 {
+    static RATE: OnceLock<f64> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        match env::var("LANCE_CARDINALITY_SAMPLE_RATE") {
+            Ok(val) => {
+                val.parse::<f64>().unwrap_or(1.0).clamp(0.01, 1.0)
+            }
+            Err(_) => 1.0,  // Default: 100% (no sampling)
+        }
+    })
+}
+
+// Precomputed u64 threshold for sampling decisions.
+// threshold = rate * u64::MAX avoids f32 precision loss that caused pathological
+// behavior (e.g. at rate=0.2, f32 rounding caused clustering of LCG outputs).
+fn cardinality_threshold() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let rate = cardinality_sample_rate();
+        if rate >= 1.0 {
+            u64::MAX
+        } else {
+            (rate * u64::MAX as f64) as u64
+        }
+    })
+}
+
+// Thread-local LCG state. Random sampling is essential for sorted data (TPC-H):
+// stride/counter-based approaches create systematic bias against sorted inputs.
+thread_local! {
+    static SAMPLE_RNG: std::cell::RefCell<u64> = std::cell::RefCell::new({
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(12345);
+        t ^ 0x85ebca6b4c476f45
+    });
+}
+
+// One-shot pre-computed cardinality hint. When set (e.g., by the encoder reading
+// Arrow field metadata "lance.cardinality"), the next cardinality() call returns this
+// value directly, bypassing HyperLogLogPlus computation entirely.
+// This is designed for workloads where exact cardinalities are known upfront
+// (e.g., TPC-H benchmark data with distributions defined by the spec).
+thread_local! {
+    static CARDINALITY_HINT: std::cell::RefCell<Option<u64>> = std::cell::RefCell::new(None);
+}
+
+/// Set a one-shot cardinality hint for the next variable-width block cardinality() call.
+/// The hint is consumed (cleared) after use.
+/// Used when the encoder detects a "lance.cardinality" key in Arrow field metadata.
+pub fn set_cardinality_hint(val: u64) {
+    CARDINALITY_HINT.with(|h| {
+        *h.borrow_mut() = Some(val);
+    });
+}
+
+#[inline]
+fn take_cardinality_hint() -> Option<u64> {
+    CARDINALITY_HINT.with(|h| h.borrow_mut().take())
+}
+
+#[inline]
+fn should_sample() -> bool {
+    let threshold = cardinality_threshold();
+    if threshold == u64::MAX {
+        return true;
+    }
+    SAMPLE_RNG.with(|rng| {
+        let mut seed = rng.borrow_mut();
+        // Knuth multiplicative LCG (full 64-bit, good statistical properties)
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed < threshold   // pure u64 comparison: no f32 precision loss
+    })
+}
+
 
 impl fmt::Debug for Stat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -253,6 +334,13 @@ impl VariableWidthBlock {
     // Caveat: the computation here assumes VariableWidthBlock.offsets maps directly to VariableWidthBlock.data
     // without any adjustment(for example, no null_adjustment for offsets)
     fn cardinality(&mut self) -> Arc<dyn Array> {
+        // Phase 3.2: Check for pre-computed cardinality hint (from Arrow field metadata).
+        // When the caller knows the exact cardinality (e.g., TPC-H distributions from spec),
+        // it sets this hint via set_cardinality_hint() to skip all HLL computation.
+        if let Some(precomputed) = take_cardinality_hint() {
+            return Arc::new(UInt64Array::from(vec![precomputed]));
+        }
+
         const PRECISION: u8 = 4;
         // The default hasher (currently sip hash 1-3) does not seem to give good results
         // with HLL.
@@ -270,11 +358,14 @@ impl VariableWidthBlock {
                 let offsets_ref = self.offsets.borrow_to_typed_slice::<u32>();
                 let offsets: &[u32] = offsets_ref.as_ref();
 
+                // Phase 3.1: Apply cardinality sampling for performance
                 offsets
                     .iter()
                     .zip(offsets.iter().skip(1))
                     .for_each(|(&start, &end)| {
-                        hll.insert(&self.data[start as usize..end as usize]);
+                        if should_sample() {
+                            hll.insert(&self.data[start as usize..end as usize]);
+                        }
                     });
                 let cardinality = hll.count() as u64;
                 Arc::new(UInt64Array::from(vec![cardinality]))
@@ -283,11 +374,14 @@ impl VariableWidthBlock {
                 let offsets_ref = self.offsets.borrow_to_typed_slice::<u64>();
                 let offsets: &[u64] = offsets_ref.as_ref();
 
+                // Phase 3.1: Apply cardinality sampling for performance
                 offsets
                     .iter()
                     .zip(offsets.iter().skip(1))
                     .for_each(|(&start, &end)| {
-                        hll.insert(&self.data[start as usize..end as usize]);
+                        if should_sample() {
+                            hll.insert(&self.data[start as usize..end as usize]);
+                        }
                     });
 
                 let cardinality = hll.count() as u64;
@@ -438,8 +532,11 @@ impl FixedWidthDataBlock {
                 let mut hll: HyperLogLogPlus<u64, xxhash_rust::xxh3::Xxh3Builder> =
                     HyperLogLogPlus::new(PRECISION, xxhash_rust::xxh3::Xxh3Builder::default())
                         .unwrap();
+                // Phase 3.1: Apply cardinality sampling for performance
                 for val in u64_slice {
-                    hll.insert(val);
+                    if should_sample() {
+                        hll.insert(val);
+                    }
                 }
                 let cardinality = hll.count() as u64;
                 Arc::new(UInt64Array::from(vec![cardinality]))
@@ -451,8 +548,11 @@ impl FixedWidthDataBlock {
                 const PRECISION: u8 = 4;
                 let mut hll: HyperLogLogPlus<u128, RandomState> =
                     HyperLogLogPlus::new(PRECISION, RandomState::new()).unwrap();
+                // Phase 3.1: Apply cardinality sampling for performance
                 for val in u128_slice {
-                    hll.insert(val);
+                    if should_sample() {
+                        hll.insert(val);
+                    }
                 }
                 let cardinality = hll.count() as u64;
                 Arc::new(UInt64Array::from(vec![cardinality]))

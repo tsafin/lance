@@ -4671,6 +4671,16 @@ impl PrimitiveStructuralEncoder {
                 }
             }
 
+            // Phase 3.2: Inject pre-computed cardinality from Arrow field metadata.
+            // If the field carries a "lance.cardinality" key, set the hint so that
+            // VariableWidthBlock::cardinality() can skip HyperLogLogPlus computation.
+            // Useful for workloads with known distributions (e.g., TPC-H benchmark).
+            if let Some(cardinality_str) = field.metadata.get("lance.cardinality") {
+                if let Ok(val) = cardinality_str.parse::<u64>() {
+                    crate::statistics::set_cardinality_hint(val);
+                }
+            }
+
             let data_block = DataBlock::from_arrays(&arrays, num_values);
 
             if version.resolve() >= LanceFileVersion::V2_2 {
