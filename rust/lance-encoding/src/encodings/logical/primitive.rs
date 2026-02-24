@@ -3430,6 +3430,10 @@ pub struct PrimitiveStructuralEncoder {
     field: Field,
     encoding_metadata: Arc<HashMap<String, String>>,
     version: LanceFileVersion,
+    // Phase 3.4: pre-computed cardinality read once at encoder creation; reused
+    // across all batches to avoid per-batch thread-local set/take overhead and
+    // to work correctly with spawn_cpu task pools in the streaming path.
+    known_cardinality: Option<u64>,
 }
 
 struct CompressedLevelsChunk {
@@ -3457,6 +3461,9 @@ impl PrimitiveStructuralEncoder {
         field: Field,
         encoding_metadata: Arc<HashMap<String, String>>,
     ) -> Result<Self> {
+        let known_cardinality = encoding_metadata
+            .get("lance.cardinality")
+            .and_then(|s| s.parse::<u64>().ok());
         Ok(Self {
             accumulation_queue: AccumulationQueue::new(
                 options.cache_bytes_per_column,
@@ -3471,6 +3478,7 @@ impl PrimitiveStructuralEncoder {
             field,
             encoding_metadata,
             version: options.version,
+            known_cardinality,
         })
     }
 
@@ -4620,6 +4628,7 @@ impl PrimitiveStructuralEncoder {
         let encoding_metadata = self.encoding_metadata.clone();
         let support_large_chunk = self.support_large_chunk;
         let version = self.version;
+        let known_cardinality = self.known_cardinality;
         let task = spawn_cpu(move || {
             let num_values = arrays.iter().map(|arr| arr.len() as u64).sum();
             let is_simple_validity = repdefs.iter().all(|rd| rd.is_simple_validity());
@@ -4671,14 +4680,13 @@ impl PrimitiveStructuralEncoder {
                 }
             }
 
-            // Phase 3.2: Inject pre-computed cardinality from Arrow field metadata.
-            // If the field carries a "lance.cardinality" key, set the hint so that
-            // VariableWidthBlock::cardinality() can skip HyperLogLogPlus computation.
-            // Useful for workloads with known distributions (e.g., TPC-H benchmark).
-            if let Some(cardinality_str) = field.metadata.get("lance.cardinality") {
-                if let Ok(val) = cardinality_str.parse::<u64>() {
-                    crate::statistics::set_cardinality_hint(val);
-                }
+            // Phase 3.4: Use pre-computed cardinality cached in the encoder at creation
+            // time (read once from encoding_metadata["lance.cardinality"]).  Reusing the
+            // cached value avoids re-parsing metadata on every batch and works correctly
+            // with spawn_cpu task pools used in the streaming path (the old field.metadata
+            // approach was fragile in that context).
+            if let Some(cardinality) = known_cardinality {
+                crate::statistics::set_cardinality_hint(cardinality);
             }
 
             let data_block = DataBlock::from_arrays(&arrays, num_values);

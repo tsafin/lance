@@ -399,6 +399,10 @@ pub struct PrimitiveFieldEncoder {
     column_index: u32,
     field: Field,
     max_page_bytes: u64,
+    // Phase 3.4: pre-computed cardinality read once from field metadata at encoder
+    // creation; reused across all batches via set_cardinality_hint() inside each
+    // encode task so VariableWidthBlock::cardinality() skips HLL computation.
+    known_cardinality: Option<u64>,
 }
 
 impl PrimitiveFieldEncoder {
@@ -408,6 +412,10 @@ impl PrimitiveFieldEncoder {
         column_index: u32,
         field: Field,
     ) -> Result<Self> {
+        let known_cardinality = field
+            .metadata
+            .get("lance.cardinality")
+            .and_then(|s| s.parse::<u64>().ok());
         Ok(Self {
             accumulation_queue: AccumulationQueue::new(
                 options.cache_bytes_per_column,
@@ -418,6 +426,7 @@ impl PrimitiveFieldEncoder {
             max_page_bytes: options.max_page_bytes,
             array_encoding_strategy,
             field,
+            known_cardinality,
         })
     }
 
@@ -427,9 +436,15 @@ impl PrimitiveFieldEncoder {
             .create_array_encoder(&arrays, &self.field)?;
         let column_idx = self.column_index;
         let data_type = self.field.data_type();
+        let known_cardinality = self.known_cardinality;
 
         Ok(tokio::task::spawn(async move {
             let num_values = arrays.iter().map(|arr| arr.len() as u64).sum();
+            // Phase 3.4: set pre-cached cardinality so VariableWidthBlock::cardinality()
+            // skips HyperLogLogPlus.  Cached once at encoder creation, reused every batch.
+            if let Some(cardinality) = known_cardinality {
+                crate::statistics::set_cardinality_hint(cardinality);
+            }
             let data = DataBlock::from_arrays(&arrays, num_values);
             let mut buffer_index = 0;
             let array = encoder.encode(data, &data_type, &mut buffer_index)?;
